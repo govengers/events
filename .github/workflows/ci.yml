@@ -2,9 +2,11 @@ name: CI
 
 # govengers/events, from the library template of govengers/standards (templates/library).
 #
-# Every push and pull request: lint, unit tests of changed and affected packages (TST-014), the end-to-end suite
-# unless it is unchanged (TST-015), vulncheck, and README badges from main. Nightly: every test, uncached, so a
-# flaky test cannot hide in the cache for longer than a day.
+# Every push and pull request: lint, unit tests of changed and affected packages (TST-014), the end-to-end suite unless
+# it is unchanged (TST-015), vulncheck, and README badges from main; the check job fails a run that is not full over
+# budget-seconds (TST-018). Nightly, on v* tags and on demand (workflow_dispatch): every test, uncached, so a flaky test
+# cannot hide in the cache for longer than a day and a release is never tested from the cache. A red scheduled or
+# dispatched run opens an issue assigned to the logins in the variable CI_ALERT_ASSIGNEES (TST-021).
 on:
   push:
     branches: [main]
@@ -12,19 +14,34 @@ on:
   pull_request:
   schedule:
     - cron: "17 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run; pushes to main and tags always finish.
+# One group per ref and event: a new push to a pull request cancels its older run; pushes to main, tags and full
+# runs always finish, and a full run never waits for a push or the other way round (TST-021).
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   library:
     uses: govengers/.github/.github/workflows/go-library.yml@v1
     with:
-      full: ${{ github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v') }}
+      full: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}
+      budget-seconds: 300 # TST-018: fails a run that is not full when its checks took over 300 s
     permissions:
       contents: write # the badges job pushes test and coverage badges to the badges branch
+
+  # A red scheduled or dispatched run opens an issue, every further red run comments, the next green one closes it
+  alert:
+    needs: library
+    if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
+    with:
+      result: ${{ needs.library.result }}
+      assignees: ${{ vars.CI_ALERT_ASSIGNEES }}
+    permissions:
+      issues: write # the issue of a red scheduled or dispatched run
+      actions: read # its failed jobs
